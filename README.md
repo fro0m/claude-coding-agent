@@ -46,11 +46,29 @@ The credit covers this app’s API calls. It does not extend interactive Claude 
 ## Resume a session
 
 1. Stop other clients writing to the conversation. Back up important local history under `~/.claude/projects`. The app’s locks coordinate only its own instances.
-2. Enter the original project directory and click **Browse** to choose from up to 100 sessions, or paste the session UUID. Leave the ID blank for a fresh conversation.
+2. Enter the original project directory and click **Browse** to search saved sessions, or paste the session UUID. Leave the ID blank for a fresh conversation.
 3. Leave **Model override** blank. Each resumed session uses its last recorded assistant model, skipping synthetic errors and side conversations. A new parent uses the SDK default. Enter a model ID to override the group for this connection.
 4. Click **Connect**. The app previews up to 30 recent messages. Long transcripts can trigger costly compaction. Wait for active work to finish and disconnect before reopening the session elsewhere.
 
 Only standalone local Claude Code transcripts can be resumed. Cloud-only sessions, regular Claude chats and running background jobs cannot be imported.
+
+### Search local history
+
+- **Browse** searches the project by session title, UUID or message text. Select a result while disconnected to fill the parent ID.
+- **Search history** or **Ctrl+F** searches saved user and assistant messages in the selected session, including older messages outside the preview. Select a match to read or copy the message. Switch to **All sessions** to search the project without interrupting work.
+- Searches run locally, newest messages first, and display up to 250 matches. Refine the query to narrow results. Search reads the transcript on disk and can show older branches. It skips tool payloads, thinking blocks and side conversations.
+
+### Continue in Claude Desktop
+
+The SDK resumes the original session ID with forking disabled. After each successful turn, the app looks for the assistant reply UUID in the native Claude Code transcript under `~/.claude/projects` (or `CLAUDE_CONFIG_DIR`). **Saved locally** confirms the parent reply is present. **Save unconfirmed** pauses automation. Check the transcript before retrying.
+
+Turn off **Auto wake**, wait for work to finish, then choose **Disconnect**. Once offline, click **Open in Desktop**. This runs [Claude Code’s Desktop command](https://code.claude.com/docs/en/cli-reference) in the original project folder.
+
+```bash
+claude --desktop --resume <session-uuid>
+```
+
+Use a Claude CLI with Desktop support, a compatible Desktop installation, the same local history and a Claude subscription sign-in. Desktop has its own billing and permissions. The app does not forward API credentials or edit Desktop’s private session database.
 
 ## Automatic delegation
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -12,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
-from engine import Hub, history, validate
+from engine import Hub, ident, search_history, transcript_path, validate
 
 CONFIG = Path.home() / ".config/claude-coding-agent/settings.json"
 SERVICE = "claude-coding-agent"
@@ -64,11 +65,14 @@ def vault():
 
 class Bridge(QObject):
     update = Signal(str, str, str)
+    found = Signal(int, "QVariantMap")
+    finished = Signal(int, str)
 
     def __init__(self):
         super().__init__()
         self.thread = self.hub = self.loop = None
         self.stopping = threading.Event()
+        self.cancel_search = threading.Event()
 
     @Slot(result="QVariantMap")
     def defaults(self):
@@ -86,13 +90,57 @@ class Bridge(QObject):
     def error(self, text):
         self.update.emit("error", "parent", str(text))
 
-    @Slot(str, result="QVariantList")
-    def history(self, folder):
+    @Slot()
+    def cancelSearch(self):
+        self.cancel_search.set()
+
+    @Slot(str, str, str, int)
+    def search(self, folder, query, sid, generation):
+        self.cancelSearch()
+        cancel = self.cancel_search = threading.Event()
+
+        def run():
+            status = ""
+            try:
+                hits = search_history(folder, query, sid, cancel.is_set)
+                for index, hit in enumerate(hits):
+                    if cancel.is_set():
+                        return
+                    if index == 250:
+                        status = "Showing 250 results. Refine your search for more."
+                        break
+                    self.found.emit(generation, hit)
+            except Exception as exc:
+                status = str(exc)
+            if not cancel.is_set():
+                self.finished.emit(generation, status)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    @Slot(str, str)
+    def desktop(self, folder, sid):
+        if self.thread and self.thread.is_alive():
+            self.error("Disconnect before opening Claude Desktop.")
+            return
         try:
-            return history(folder)
-        except Exception as exc:
-            self.error(exc)
-            return []
+            sid = ident(sid)
+            cwd = Path(folder).expanduser().resolve()
+            if not sid or not transcript_path(sid, cwd).is_file():
+                raise ValueError("No local session found in that project.")
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith("ANTHROPIC_") and k != "CLAUDE_CODE_OAUTH_TOKEN"}
+            process = subprocess.Popen(
+                ["claude", "--desktop", "--resume", sid], cwd=cwd, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, ValueError) as exc:
+            self.error(f"Could not launch Claude Desktop. {exc}")
+            return
+
+        def monitor():
+            if process.wait():
+                self.error("Desktop handoff failed. Check the Claude CLI, Desktop and subscription sign-in.")
+        threading.Thread(target=monitor, daemon=True).start()
 
     @Slot(result=str)
     def cachedKey(self):
@@ -195,6 +243,7 @@ class Bridge(QObject):
         self.post(lambda h: h.wake(enabled))
 
     def close(self):
+        self.cancelSearch()
         self.stop()
         if self.thread:
             self.thread.join(15)

@@ -63,6 +63,48 @@ class Checks(unittest.TestCase):
             self.c["model"] = "explicit"
             self.assertEqual(engine.Hub(self.c, specs, None, None).nodes["parent"].model, "explicit")
 
+    def test_history_search(self):
+        folder, sid = self.c["cwd"], self.parent.new_id
+        with patch.dict("os.environ", CLAUDE_CONFIG_DIR=folder):
+            path = engine.transcript_path(sid, folder)
+            path.parent.mkdir(parents=True)
+            rows = [
+                {"type": "user", "message": {"content": "Straße in Berlin"}},
+                {"type": "assistant", "uuid": "reply", "message": {"content": [
+                    {"type": "thinking", "thinking": "hidden"},
+                    {"type": "text", "text": "Berlin details"}]}},
+                {"type": "user", "isSidechain": True, "message": {"content": "hidden"}},
+                {"type": "user", "message": {"content": "x" * 270000}},
+            ] + [{"type": "user", "message": {"content": str(i)}} for i in range(40)]
+            path.write_text("\n".join(map(json.dumps, rows)) + "\n{")
+            self.assertEqual(len(list(engine.preview(sid, folder))), 30)
+            hits = list(engine.search_history(folder, "BERLIN", sid))
+            self.assertEqual([hit["body"] for hit in hits], ["Berlin details", "Straße in Berlin"])
+            self.assertFalse(list(engine.search_history(folder, "hidden", sid)))
+            self.assertFalse(list(engine.search_history(folder, "", sid, lambda: True)))
+            sessions = [engine.sdk.SDKSessionInfo(self.parent.new_id, "Coding", 0)]
+            with patch.object(engine.sdk, "list_sessions", return_value=sessions):
+                for term in ("CODING", sid[:9], "strasse"):
+                    self.assertEqual(next(engine.search_history(folder, term))["id"], sid)
+
+    def test_desktop_handoff(self):
+        folder, sid = self.c["cwd"], self.parent.new_id
+        with patch.dict("os.environ", CLAUDE_CONFIG_DIR=folder,
+                        ANTHROPIC_API_KEY="sk-ant-test-local"), patch("main.subprocess.Popen") as launch:
+            path = engine.transcript_path(sid, folder)
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"type": "assistant", "uuid": "ok", "message": {}}))
+            self.assertTrue(engine.saved_reply(sid, folder, "ok"))
+            self.assertFalse(engine.saved_reply(sid, folder, "unwritten"))
+            bridge = main.Bridge()
+            bridge.desktop(folder, "bad id")
+            launch.assert_not_called()
+            launch.return_value.wait.return_value = 0
+            bridge.desktop(folder, sid)
+            self.assertEqual(launch.call_args.args[0], ["claude", "--desktop", "--resume", sid])
+            self.assertEqual(launch.call_args.kwargs["cwd"], Path(folder))
+            self.assertNotIn("ANTHROPIC_API_KEY", launch.call_args.kwargs["env"])
+
     def test_launcher_environment(self):
         with patch.dict("os.environ", ANTHROPIC_API_KEY="sk-ant-test-local",
                         ANTHROPIC_CUSTOM_HEADERS="x-test: OK"):

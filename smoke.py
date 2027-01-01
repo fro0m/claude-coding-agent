@@ -58,7 +58,12 @@ async def test(root, url, resume_url):
     finally:
         h.quit.set()
         await task
-    print("Testing resume", sid, e.history(root))
+    path = e.transcript_path(sid, root)
+    before = path.stat().st_size
+    assert any(hit["id"] == sid for hit in e.search_history(root, "delegate"))
+    assert ("saved", "parent", "Saved locally") in out
+    assert ("saved", "review", "Saved locally") in out
+    print("Testing resume", sid)
     url = resume_url
     c, s = e.validate(dict(c, sid=sid, childMode="off", model="", key="", overrideWorkspace=False))
     assert e.session_model(sid, root) == "claude-opus-5-6"
@@ -73,6 +78,13 @@ async def test(root, url, resume_url):
     finally:
         h.quit.set()
         await task
+    assert path.stat().st_size > before
+    restored = e.sdk.get_session_messages(sid, directory=root)
+    assert "DELEGATE" in str(restored[0].message)
+    assert "Linked children" not in str(restored[0].message)
+    assert "CHECK" in str(restored[-2].message)
+    assert restored[-1].type == "assistant" and "OK" in str(restored[-1].message)
+    assert any(hit["body"] == "CHECK" for hit in e.search_history(root, "check", sid))
     print("PASS")
 
 

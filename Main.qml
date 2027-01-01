@@ -26,7 +26,7 @@ ApplicationWindow {
     palette.highlight: "#524381"
     palette.highlightedText: "white"
     palette.placeholderText: "#8593a9"
-    property var initial: bridge.defaults()
+    property var initial: bridge ? bridge.defaults() : ({})
     property string phase: "offline"
     readonly property bool online: phase === "online"
     readonly property bool locked: phase !== "offline"
@@ -38,6 +38,12 @@ ApplicationWindow {
     property bool followTail: true
     property string connectedModel: ""
     property string currentId: ""
+    property string saveStatus: ""
+    Shortcut {
+        sequences: [StandardKey.Find]
+        enabled: !picker.visible
+        onActivated: picker.show(session.text.trim())
+    }
     function appendEntry(kind, target, body) {
         var atEnd = followTail || transcript.atYEnd
         entries.append({kindName:kind, recipient:target || "parent", bodyText:body,
@@ -52,10 +58,18 @@ ApplicationWindow {
     }
     Connections {
         target: bridge
+        function onFound(token, hit) {
+            if (picker.visible && token === picker.generation) results.append(hit)
+        }
+        function onFinished(token, status) {
+            if (token !== picker.generation) return
+            picker.searching = false
+            picker.status = status
+        }
         function onUpdate(kind, target, text) {
             if (kind === "state") {
                 phase = text
-                if (phase === "starting") {entries.clear(); currentId = ""; spending = "—"; followTail = true}
+                if (phase === "starting") {entries.clear(); currentId = ""; saveStatus = ""; spending = "—"; followTail = true}
                 if (phase === "offline") {
                     connectedModel = ""
                     wakeSwitch.checked = false
@@ -67,6 +81,8 @@ ApplicationWindow {
                 var recipient = destination.currentText
                 addresses = JSON.parse(text)
                 destination.currentIndex = Math.max(0, addresses.indexOf(recipient))
+            } else if (kind === "saved") {
+                if (target === "parent") saveStatus = text
             } else if (kind === "model") { connectedModel = text
             } else if (kind === "children") { childList.text = text
             } else if (kind === "sid") {
@@ -201,10 +217,10 @@ ApplicationWindow {
             }
             Label { text: "Claude Coding Agent"; color: win.ink; font.pixelSize: 18; font.bold: true }
             Rectangle {
-                implicitWidth: status.width + 25; implicitHeight: 26; radius: 13
+                implicitWidth: connectionBadge.width + 25; implicitHeight: 26; radius: 13
                 color: online ? "#173630" : win.panel
                 Row {
-                    id: status; anchors.centerIn: parent; spacing: 7
+                    id: connectionBadge; anchors.centerIn: parent; spacing: 7
                     Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 7; height: 7; radius: 4; color: online ? win.mint : locked ? "#eec374" : win.muted }
                     Label { text: phase; color: online ? win.mint : win.muted; font.pixelSize: 12 }
                 }
@@ -253,13 +269,15 @@ ApplicationWindow {
                         Hint { text: "Parent session" }
                         Action {
                             text: "Browse"; implicitHeight: 29; enabled: !locked
-                            onClicked: {
-                                past.model = bridge.history(folder.text.trim())
-                                picker.open()
-                            }
+                            onClicked: picker.show("")
                         }
                     }
                     Entry { id: session; text: initial.sid || ""; placeholderText: "Leave blank for a new session"; readOnly: locked }
+                    Action {
+                        text: "Open in Desktop  ↗"; implicitHeight: 30; Layout.fillWidth: true
+                        visible: !locked && session.text.trim().length > 0
+                        onClicked: bridge.desktop(folder.text.trim(), session.text.trim())
+                    }
                     Hint { text: "Model override  ·  optional" }
                     Entry {
                         id: modelName; readOnly: locked
@@ -267,7 +285,7 @@ ApplicationWindow {
                     }
                     Connections {
                         target: session
-                        function onTextChanged() { if (!locked) modelName.clear() }
+                        function onTextChanged() { if (!locked) { modelName.clear(); saveStatus = ""; currentId = "" } }
                     }
                     Hint { text: "Child sessions" }
                     Choice {
@@ -370,11 +388,21 @@ ApplicationWindow {
                 Layout.fillWidth: true; Layout.margins: 18; spacing: 14
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
-                    Label { text: "Conversation"; color: win.ink; font.bold: true; font.pixelSize: 18 }
+                    RowLayout {
+                        Label { text: "Conversation"; color: win.ink; font.bold: true; font.pixelSize: 18 }
+                        Hint {
+                            text: saveStatus; color: saveStatus === "Saved locally" ? win.mint : win.muted
+                            elide: Text.ElideRight; maximumLineCount: 1
+                        }
+                    }
                     Hint { text: currentId || session.text || "New parent session"; elide: Text.ElideMiddle; maximumLineCount: 1 }
                 }
+                Action {
+                    text: "Search history"; implicitHeight: 32
+                    onClicked: picker.show(session.text.trim())
+                }
                 ColumnLayout {
-                    spacing: 1; Layout.maximumWidth: 230
+                    spacing: 1; Layout.maximumWidth: 150
                     Switch {
                         id: wakeSwitch; text: "Auto wake"; enabled: online; padding: 0
                         indicator: Rectangle {
@@ -498,20 +526,103 @@ ApplicationWindow {
             }
         }
     }
+    ListModel { id: results }
     Dialog {
-        id: picker; modal: true; title: "Local Claude sessions"
-        width: Math.min(win.width - 80, 680); height: Math.min(win.height-100, 510)
-        anchors.centerIn: parent; standardButtons: Dialog.Cancel
-        contentItem: ListView {
-            id: past; clip: true; spacing: 3; ScrollBar.vertical: ScrollBar {}
-            Label { anchors.centerIn: parent; visible: past.count === 0; text: "No saved sessions found for this directory."; color: win.muted }
-            delegate: ItemDelegate {
-                width: past.width; height: 62
-                contentItem: ColumnLayout {
-                    Label { text: modelData.title || "Untitled session"; textFormat: Text.PlainText; color: win.ink; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Hint { text: modelData.id }
+        id: picker; modal: true
+        property string scopeId: ""
+        property int generation: 0
+        property string status: ""
+        property bool searching: false
+        property string detail: ""
+        title: scopeId ? "Search saved messages" : "Browse project sessions"
+        width: Math.min(win.width - 80, 740); height: Math.min(win.height-90, 590)
+        anchors.centerIn: parent; standardButtons: Dialog.Close
+        function show(sid) {
+            scopeId = sid
+            query.clear()
+            open()
+            restart(1)
+            query.forceActiveFocus()
+        }
+        function restart(delay) {
+            generation++
+            bridge.cancelSearch()
+            results.clear()
+            detail = ""
+            searching = true
+            status = ""
+            debounce.interval = delay
+            debounce.restart()
+        }
+        onClosed: { generation++; debounce.stop(); bridge.cancelSearch(); results.clear(); detail = "" }
+        Timer {
+            id: debounce
+            onTriggered: bridge.search(folder.text.trim(), query.text, picker.scopeId, picker.generation)
+        }
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                Entry {
+                    id: query; objectName: "historyQuery"
+                    placeholderText: picker.scopeId ? "Search saved messages…" : "Search by title, session ID or message…"
+                    onTextEdited: picker.restart(300)
+                    onAccepted: picker.restart(1)
                 }
-                onClicked: { session.text = modelData.id; currentId = session.text; picker.close() }
+                Action {
+                    text: picker.scopeId ? "All sessions" : "Parent only"
+                    visible: session.text.trim().length > 0
+                    onClicked: { picker.scopeId = picker.scopeId ? "" : session.text.trim(); picker.restart(1) }
+                }
+            }
+            Hint {
+                text: picker.status || (picker.searching ? "Searching…  " + results.count :
+                    results.count ? results.count + (picker.scopeId ? " messages" : " sessions") :
+                    query.text.trim() ? "No matches found" : "No saved history found")
+                visible: !picker.detail
+            }
+            ListView {
+                id: past; objectName: "historyResults"
+                visible: !picker.detail
+                Layout.fillWidth: true; Layout.fillHeight: true
+                clip: true; spacing: 5; model: results; ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    width: past.width - 12; implicitHeight: summary.implicitHeight + 22
+                    background: Rectangle { radius: 8; color: parent.hovered ? "#303249" : win.panel }
+                    contentItem: ColumnLayout {
+                        id: summary; spacing: 4
+                        Label {
+                            text: model.title; textFormat: Text.PlainText; color: win.ink
+                            Layout.fillWidth: true; elide: Text.ElideRight; font.bold: true
+                        }
+                        Hint { text: model.id; visible: !picker.scopeId; color: win.accent }
+                        Hint { text: model.snippet; visible: !!text; maximumLineCount: 2; elide: Text.ElideRight }
+                    }
+                    onClicked: {
+                        if (picker.scopeId) {
+                            picker.detail = model.body
+                            Qt.callLater(function() {
+                                var term = query.text.trim().toLowerCase()
+                                var pos = picker.detail.toLowerCase().indexOf(term)
+                                detailText.cursorPosition = Math.max(0, pos)
+                                if (term && pos >= 0) detailText.select(pos, pos + term.length)
+                            })
+                        } else if (locked) {
+                            picker.scopeId = model.id
+                            picker.restart(1)
+                        } else {
+                            session.text = model.id
+                            picker.close()
+                        }
+                    }
+                }
+            }
+            Action { visible: !!picker.detail; text: "← Results"; onClicked: picker.detail = "" }
+            ScrollView {
+                Layout.fillWidth: true; Layout.fillHeight: true; visible: !!picker.detail; clip: true
+                TextArea {
+                    id: detailText; persistentSelection: true; text: picker.detail; textFormat: TextEdit.PlainText
+                    readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap; color: win.ink
+                }
             }
         }
     }
